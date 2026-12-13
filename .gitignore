@@ -8,3 +8,4 @@ models/
 # Model outputs
 outputs/
 __pycache__/
+.DS_Store
