@@ -7,3 +7,4 @@ models/
 
 # Model outputs
 outputs/
+__pycache__/

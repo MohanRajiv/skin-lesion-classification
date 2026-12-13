@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader, Dataset
@@ -40,19 +41,31 @@ class SkinDataset(Dataset):
 
 
 def evaluate(model, loader, device):
+    """Returns (y_true, y_pred, mean unweighted cross-entropy)."""
     model.eval()
     y_true = []
     y_pred = []
-    
+    total_loss = 0.0
+
     with torch.no_grad():
         for x, y in loader:
             x = x.to(device)
             logits = model(x)
+            total_loss += F.cross_entropy(logits, y.to(device), reduction='sum').item()
             preds = torch.argmax(logits, dim=1).cpu().tolist()
             y_true.extend(y.tolist())
             y_pred.extend(preds)
-            
-    return y_true, y_pred
+
+    return y_true, y_pred, total_loss / max(len(y_true), 1)
+
+
+def subsample_train(train_df, fraction, seed):
+    """Stratified subset of the training split (at least one image per class)."""
+    if fraction >= 1.0:
+        return train_df
+    parts = [g.sample(n=max(1, round(len(g) * fraction)), random_state=seed)
+             for _, g in train_df.groupby('label')]
+    return pd.concat(parts).reset_index(drop=True)
 
 
 def main(args):
@@ -69,6 +82,7 @@ def main(args):
     ckpt_path = args.output_dir / "best_resnet50.pt"
 
     train_df, val_df, test_df = load_splits(args.data_dir, split_dir=args.split_dir)
+    train_df = subsample_train(train_df, args.train_fraction, args.seed)
     print(f"Using {device} | train: {len(train_df)}, val: {len(val_df)}, test: {len(test_df)}")
 
     train_s = train_df[["image_id", "lesion_id", "dx"]].copy()
@@ -81,7 +95,7 @@ def main(args):
     splits_df = pd.concat([train_s, val_s, test_s], ignore_index=True)
     splits_df.to_csv(args.output_dir / "splits.csv", index=False)
 
-    train_ds = SkinDataset(train_df, training=True)
+    train_ds = SkinDataset(train_df, training=not args.no_augment)
     val_ds = SkinDataset(val_df, training=False)
     test_ds = SkinDataset(test_df, training=False)
 
@@ -116,13 +130,16 @@ def main(args):
             {'params': model.fc.parameters(), 'lr': 1e-3}
         ], weight_decay=1e-4)
 
-    # Learning rate scheduler: linear warmup then cosine decay
-    warmup_epochs = args.warmup_epochs
-    cosine_epochs = max(args.epochs - warmup_epochs, 1)
+    # Learning rate scheduler: linear warmup then cosine decay (skipped with --no-schedule)
+    if args.no_schedule:
+        scheduler = None
+    else:
+        warmup_epochs = args.warmup_epochs
+        cosine_epochs = max(args.epochs - warmup_epochs, 1)
 
-    warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_epochs)
-    cosine_scheduler = CosineAnnealingLR(optimizer, T_max=cosine_epochs, eta_min=1e-6)
-    scheduler = SequentialLR(optimizer,schedulers=[warmup_scheduler, cosine_scheduler],milestones=[warmup_epochs])
+        warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_epochs)
+        cosine_scheduler = CosineAnnealingLR(optimizer, T_max=cosine_epochs, eta_min=1e-6)
+        scheduler = SequentialLR(optimizer,schedulers=[warmup_scheduler, cosine_scheduler],milestones=[warmup_epochs])
 
     counts = np.bincount(train_df["label"], minlength=NUM_CLASSES)
     weights = len(train_df) / (NUM_CLASSES * counts)
@@ -141,6 +158,11 @@ def main(args):
             model.layer4.train()
             model.fc.train()
 
+        # running training metrics (train mode, with augmentation; unweighted CE so it is
+        # comparable with the validation loss)
+        train_loss_sum = 0.0
+        train_true, train_pred = [], []
+
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
             optimizer.zero_grad()
@@ -149,18 +171,31 @@ def main(args):
             loss.backward()
             optimizer.step()
 
+            train_loss_sum += F.cross_entropy(out.detach(), y, reduction='sum').item()
+            train_true.extend(y.cpu().tolist())
+            train_pred.extend(out.detach().argmax(dim=1).cpu().tolist())
+
+        train_loss = train_loss_sum / len(train_true)
+        train_acc = accuracy_score(train_true, train_pred)
+        train_f1 = f1_score(train_true, train_pred, average='macro', zero_division=0)
+
         # validate
-        y_true, y_pred = evaluate(model, val_loader, device)
+        y_true, y_pred, val_loss = evaluate(model, val_loader, device)
         val_acc = accuracy_score(y_true, y_pred)
         val_f1 = f1_score(y_true, y_pred, average='macro', zero_division=0)
 
         history.append({
             'epoch': epoch,
+            'train_loss': train_loss,
+            'train_accuracy': train_acc,
+            'train_macro_f1': train_f1,
+            'validation_loss': val_loss,
             'validation_accuracy': val_acc,
             'validation_macro_f1': val_f1
         })
         current_lrs = [f"{g['lr']:.2e}" for g in optimizer.param_groups]
-        print(f"Epoch {epoch}/{args.epochs} - val_acc: {val_acc:.4f} - val_f1: {val_f1:.4f} - lr: {current_lrs}")
+        print(f"Epoch {epoch}/{args.epochs} - train_loss: {train_loss:.4f} - train_f1: {train_f1:.4f} "
+              f"- val_loss: {val_loss:.4f} - val_acc: {val_acc:.4f} - val_f1: {val_f1:.4f} - lr: {current_lrs}")
 
         # save best model based on macro F1
         if val_f1 > best_f1:
@@ -172,7 +207,8 @@ def main(args):
                 'classes': CLASSES
             }, ckpt_path)
 
-        scheduler.step()
+        if scheduler is not None:
+            scheduler.step()
 
     df_hist = pd.DataFrame(history)
     df_hist.to_csv(args.output_dir / "validation_metrics.csv", index=False)
@@ -181,7 +217,7 @@ def main(args):
     if args.evaluate_test:
         ckpt = torch.load(ckpt_path, map_location=device)
         model.load_state_dict(ckpt['model_state_dict'])
-        y_true, y_pred = evaluate(model, test_loader, device)
+        y_true, y_pred, _ = evaluate(model, test_loader, device)
 
         acc = accuracy_score(y_true, y_pred)
         print(f"\nBest epoch: {ckpt['epoch']} | Test acc: {acc:.4f}")
@@ -204,6 +240,12 @@ if __name__ == '__main__':
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/resnet50"))
     parser.add_argument("--fine-tune-all", action="store_true")
     parser.add_argument("--warmup-epochs", type=int, default=3)
+    parser.add_argument("--no-schedule", action="store_true",
+                        help="keep the peak learning rates for every epoch (no warmup or cosine decay)")
+    parser.add_argument("--train-fraction", type=float, default=1.0,
+                        help="use a stratified fraction of the training split (overfitting demo)")
+    parser.add_argument("--no-augment", action="store_true",
+                        help="disable flip augmentation on the training images")
     parser.add_argument("--evaluate-test", action="store_true")
     
     args = parser.parse_args()
